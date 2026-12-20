@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Manage the user-level qwen-codex service (install it first, see README).
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+unit=qwen-codex.service
+case "${1:-status}" in
+    start | stop | restart) systemctl --user "$1" "$unit" ;;
+    status)
+        systemctl --user status "$unit" --no-pager -n 5 || true
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://${QWEN_CODEX_LISTEN:-127.0.0.1:8765}/qwen" || true)
+        if [[ "$code" == 401 ]]; then echo "本机 /qwen 在监听（不带令牌返回 401，正常）"; else echo "本机 /qwen 无响应（HTTP $code）"; fi
+        ;;
+    logs) shift; exec journalctl --user -u "$unit" -o cat "${@:--f}" ;;
+    token) .venv/bin/python -c 'import bridge; print(bridge.load_token())' ;;
+    *) echo "用法: $0 start|stop|restart|status|logs [journalctl 参数]|token" >&2; exit 2 ;;
+esac
