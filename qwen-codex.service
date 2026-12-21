@@ -1,0 +1,18 @@
+# User-level unit. Assumes the repo lives at ~/qwen-codex; adjust both paths otherwise.
+[Unit]
+Description=Qwen glasses -> local Codex app-server bridge
+
+[Service]
+WorkingDirectory=%h/qwen-codex
+ExecStart=%h/qwen-codex/.venv/bin/python -u bridge.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# Defaults shown; uncomment to change.
+# Environment=QWEN_CODEX_LISTEN=127.0.0.1:8765
+# Environment=QWEN_CODEX_MODEL=gpt-6-luna
+# Environment=QWEN_CODEX_EFFORT=low
+# Environment=QWEN_CODEX_BIN=%h/.local/bin/codex
+
+[Install]
+WantedBy=default.target

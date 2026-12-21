@@ -1,67 +1,73 @@
-# 千问眼镜调用本机 Codex
+# qwen-codex：千问眼镜 G1 对话本机 Codex
 
-目标口令是按平常方式唤醒眼镜，再说「打开代码助手」或「召唤 Codex，解释一下什么是递归」。实际召回效果取决于千问平台、设备固件和真机绑定。没有修改硬件唤醒词。
+## 是什么
 
-从 [一次提问的完整路径](REVIEW.md) 开始审阅。当前实现面向 G1 的开发者模式，千问负责识别语音和播报，个人电脑运行桥接服务与 Codex CLI，OpenAI 执行推理。
+千问 AI 眼镜 G1 的「自定义 Agent」（ASR_TEXT 模式）由千问云端通过 WebSocket 连到这台电脑上的 `bridge.py`。bridge 常驻一个 `codex app-server` 子进程，用本机 Codex 的 ChatGPT 账号额度回答，并逐句流式播报。不调用 OpenAI API。
 
-## 本机准备
+- 每个眼镜会话对应一个 Codex thread，多轮上下文由 Codex 维护。连接意外断开后，会话保留 10 分钟，期间可以恢复（RESUMED）。
+- 说话即可打断正在播报的回答。本地指令：「停止 / 打住 / 别说了」「清空对话 / 重新开始」（新开 thread）「退出 / 再见」。
+- Codex thread 设置：只读沙箱，不弹审批，不落盘（ephemeral）。关闭 shell、MCP、hooks、apps、plugins、memories 和网页搜索，并用语音助手提示词替换默认的编程提示词。Codex 不能读写这台电脑上的文件。
+- app-server 退出后自动重启（1 秒起指数退避，最长 60 秒）。日志只记连接、耗时、token 数和错误类型，不记对话内容。千问只传语音转写的文字。
 
-测试环境为 Ubuntu、Python 3.14、Codex CLI 0.178.0、用户级 systemd 和 OpenSSH。启动脚本依赖 curl、ssh-keyscan、ssh-keygen 和 journalctl。桥接服务调用 `~/.local/bin/codex`，需要在这台电脑上完成 Codex 登录。若安装在其他位置，请先调整 [命令路径](bridge.py#L23)。
+| 文件 | 作用 |
+| --- | --- |
+| `bridge.py` | 千问 WebSocket 协议、会话、逐句切分、插话 |
+| `appserver.py` | `codex app-server` 子进程与 JSON-RPC |
+| `qwen-codex` / `qwen-codex.service` | 管理脚本 / 用户级 systemd unit |
+| `check.py` | 对运行中的服务做真实冒烟（调用 4 次 Codex） |
+| `test_bridge.py` + `fake_app_server.py` | 离线单测，不耗额度 |
+
+## 安装
+
+需要 Python 3.11 及以上、[uv](https://docs.astral.sh/uv/)，以及已用 ChatGPT 账号登录的 Codex CLI（`codex login`）。下面假设仓库位于 `~/qwen-codex`；放在其他位置时，要同步修改 `qwen-codex.service` 里的两处路径。
 
 ```bash
-uv venv --python 3.14
-uv pip install -r requirements.txt
-.venv/bin/python -m unittest -v
+git clone https://github.com/ZvezdyUTO/qwen-codex ~/qwen-codex && cd ~/qwen-codex
+uv venv --python 3.13 && uv pip install -r requirements.txt
+.venv/bin/python -m unittest                        # 离线测试
+systemctl --user link ~/qwen-codex/qwen-codex.service
+systemctl --user enable --now qwen-codex            # 开机自启并立即启动
+loginctl enable-linger "$USER"                      # 可选：不登录桌面也常驻
+./qwen-codex status                                 # 看到「返回 401，正常」即在监听
+.venv/bin/python check.py                           # 可选：真实冒烟，消耗 4 次 Codex 调用
 ```
 
-只有运行 `./glasses start` 才会开启临时公网隧道。先阅读下方的数据说明。已有千问应用时，在原应用更新地址和令牌即可。要恢复眼镜正式环境，可在[设备管理](https://device.qianwen.com/aistudio/device-manage)关闭开发者模式。
+服务默认监听 `127.0.0.1:8765`，路径 `/qwen`。公网入口由 Tailscale Funnel 转发到这里，例如 `tailscale funnel --bg 8765`。转发后，后端收到的路径必须仍然是 `/qwen`。
 
-## 测试与停用
+管理命令：`./qwen-codex start|stop|restart|status|logs|token`。配置项用环境变量设置，写在 unit 文件的 `Environment=` 里，改完执行 `systemctl --user daemon-reload` 和 `./qwen-codex restart`。
 
-以下命令在仓库根目录运行。
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `QWEN_CODEX_LISTEN` | `127.0.0.1:8765` | 监听地址 |
+| `QWEN_CODEX_MODEL` | `gpt-6-luna` | Codex 模型，可选值见 Codex 里的 `/model` |
+| `QWEN_CODEX_EFFORT` | `low` | 推理强度 |
+| `QWEN_CODEX_BIN` | PATH 里的 `codex`，找不到时用 `~/.local/bin/codex` | codex 可执行文件 |
 
-| 命令 | 作用 |
+令牌保存在 `~/.local/state/qwen-codex/token`（权限 600）。只在文件不存在时生成，重启服务不会改变令牌。要换令牌，删掉这个文件再重启服务，然后到控制台更新。
+
+## 千问控制台怎么填
+
+1. 在[技能平台](https://device.qianwen.com/aistudio/skill-dev)完成本人认证，确认设备和固件[支持自定义 Agent](https://device.qianwen.com/docs/qwen/6909016)，并在设备管理里绑定眼镜。
+2. 应用 → 创建应用 → 创建 Agent。名称可填「代码助手」。描述可填：「用户说打开代码助手、召唤 Codex 或问一下本机 Codex 时，连接个人电脑上的 Codex 回答问题，支持连续追问。」
+3. 按[接入指南](https://device.qianwen.com/docs/qwen/6897682)依次选择自定义接入、ASR 文本、Bearer 鉴权：
+   - 地址：`wss://<机器名>.<tailnet>.ts.net/qwen`，即 Funnel 的公网域名加上 `/qwen`。
+   - 令牌：`./qwen-codex token` 输出的字符串，不要加 `Bearer ` 前缀。
+   - 不开放拍照、定位等设备能力。
+4. 先做连通性测试，再到[真机测试](https://device.qianwen.com/docs/qwen/6681505)里开启开发者模式。唤醒眼镜后说「打开代码助手」，再说「记住七十三」和「刚才的数字加二」，应听到七十五。
+
+## 排错
+
+先看日志：`./qwen-codex logs`，或 `./qwen-codex logs -n 100` 看最近 100 行。
+
+| 现象 / 日志 | 原因和处理 |
 | --- | --- |
-| `./glasses status` | 查看本机进程和最近一次隧道地址。 |
-| `./glasses stop` | 立即停止隧道及眼镜服务。 |
-| `./glasses start` | 启动最多两小时的测试，新建地址和令牌。不会设置开机自启。 |
-| `./glasses test` | 用真实 Codex 测试本机握手、问答、追问和退出。 |
-| `./glasses test --public` | 模拟云端访问当前 WSS 地址，调用两次真实 Codex。 |
-| `.venv/bin/python -m unittest -v` | 离线协议测试，不消耗 Codex 额度。 |
+| 眼镜说「Codex 没有登录」；日志有 `codex account: NOT LOGGED IN` 或 `kind=unauthorized` | 在这台电脑上执行 `codex login`（ChatGPT 账号），然后 `./qwen-codex restart`。 |
+| 眼镜说「额度用完了」；日志有 `kind=usageLimitExceeded` | ChatGPT 订阅额度用完了，等额度恢复。 |
+| 眼镜说「暂时连不上」；日志有 `codex unavailable`、`kind=httpConnectionFailed` 等 | 网络或 Codex 服务问题，稍后再试。app-server 会自动重启，看 `restarting app-server` 和 `app-server ready`。 |
+| `app-server failed: FileNotFoundError` | 找不到 codex，用 `QWEN_CODEX_BIN` 指定路径。 |
+| `app-server failed: RpcError ...` 提到 model | 模型名不可用，改 `QWEN_CODEX_MODEL`。 |
+| 日志里一直没有 `session ... CREATED` | 千问没连到本机。`./qwen-codex status` 应显示返回 401；在外网执行 `curl -i https://<机器名>.<tailnet>.ts.net/qwen` 也应返回 401。如果返回 404 或 502，检查 Funnel 的转发目标和路径。如果带上控制台里的令牌仍返回 401，说明令牌填错了。 |
+| 第一句回答要等约 3 秒 | 正常。新会话的 Codex thread 没有提示词缓存，首字约 3 秒；同一会话的后续问题约 1 秒。 |
+| 回答以「内容太长，先说到这里」结尾 | 单次回答超过 3000 字，服务会自动截断。 |
 
-临时测试使用 [localhost.run](https://localhost.run/docs/faq) 的 SSH 反向隧道，固定校验 [SSH 主机密钥](https://localhost.run/docs/security)，只转发私有 Unix 套接字。该服务终止 TLS，能接触 Bearer 令牌及对话文本。免费地址可能轮换、限速或中断。只供临时测试，别发布到技能广场。关闭后移除控制台的测试绑定和失效配置。重新启动后地址和令牌都要更新。电脑须联网且未休眠。
-
-## 首选方式
-
-1. 在[技能平台](https://device.qianwen.com/aistudio/skill-dev)完成本人认证。按[设备与固件要求](https://device.qianwen.com/docs/qwen/6909016)确认支持自定义 Agent。在设备管理中绑定眼镜。
-2. 进入应用 → 创建应用 → 创建 Agent。名称可填「代码助手」。描述可填「用户说打开代码助手、召唤 Codex 或问一下本机 Codex 时，连接个人电脑上的 Codex，回答本人提出的文字问题，支持连续追问。」
-3. 按[接入指南](https://device.qianwen.com/docs/qwen/6897682)选择自定义接入、ASR 文本、Bearer。填入 `./glasses status` 显示的完整 WSS 地址。令牌存放在 `~/.local/state/qwen-codex/token`，只填入官方控制台的令牌栏，无需添加 Bearer 前缀。不开放拍照、定位或其他设备能力。
-4. 做连通性测试，创建后在编辑页选择[真机测试](https://device.qianwen.com/docs/qwen/6681505)并启用开发者模式。先问「记住七十三」，再问「刚才的数字加二」。说「停止」打断，说「清空对话」清除本次上下文，说「退出」断开。仅限本人真机调试。
-
-## 仅能创建 Skill 时
-
-[API 工具限时三秒](https://device.qianwen.com/docs/qwen/6683675)，此方式分成提问和查询结果两步。运行 `./glasses stop` 后运行 `./glasses start --skill`。按[插件工具接入](https://device.qianwen.com/docs/qwen/6679330)新建 OpenAPI 插件，使用新地址的 HTTPS 域名，不含 /qwen，认证选 Bearer。新建工具 ask_codex，POST /ask，JSON 请求体三个字符串参数。
-
-| 参数 | 来源 |
-| --- | --- |
-| user_id | 必填，系统上下文的用户千问 ID，不能由模型填写。 |
-| action | 必填，模型抽取。提问为 ask，查结果为 status。 |
-| question | 模型抽取，原问题。仅查询时可省略。 |
-
-响应是包含 status 和 text 两个字符串的对象。运行 `.venv/bin/python -m zipfile -c local-codex.zip local-codex` 生成上传包。导入 local-codex.zip 后，在 SKILL.md 编辑器里用 @ 将两处 PLUGIN.ask_codex 替换为实际工具引用，调试通过后进行真机测试。同一账号按最近一次提问保留约五分钟，勿分享此插件。备用接口默认关闭。
-
-## 数据与权限
-
-[协议](https://device.qianwen.com/docs/qwen/6897684)只接收千问转写的文字，不向此电脑传音视频。独立的本机 Codex CLI 使用已有登录，仍需调用 OpenAI 在线服务。使用临时只读会话，禁用 Shell、插件、应用、网页搜索、记忆和电脑操作。没有续接桌面聊天。桥接服务在内存保留最近四轮问答，不把口述写进命令行或访问日志。平台、隧道与模型服务各自处理传输的数据，请勿口述密码或敏感信息。
-
-只允许一个推理任务同时执行，每分钟最多十次。任何持有令牌的人都可以消耗 Codex 额度。出错可运行 `journalctl --user -u qwen-glasses -n 20`。测试结束后用 `./glasses stop` 关闭。
-
-## G1 排查
-
-- 若没进入代码助手，先确认千问 AI 穿戴 App 与当前 G1 已连接，检查眼镜固件。千问自定义 Agent 概览列出的 G1 最低固件是 `1.13.0-RS-20261207.1945`。确认支持后，唤醒并说完整的「打开代码助手」。
-- 若进入后无声，先运行 `./glasses status` 确认服务和地址。在本机运行下方命令，仅查看连接状态和错误类型，再对眼镜发起新会话。看到 ASR connected 表示本机已收到会话，平台预览调试也会产生同类记录。
-- 若临时地址失效，可重新启动临时测试并更新控制台配置。免费隧道可能延迟，语音反馈可能需要几秒。真机不依赖本机浏览器持续打开。
-
-```bash
-journalctl --user -u qwen-glasses -f -o cat | grep --line-buffered -E 'ASR connected|Codex error'
-```
+离线测试：`.venv/bin/python -m unittest`。千问消息格式见[协议文档](https://device.qianwen.com/docs/qwen/6897684)。
